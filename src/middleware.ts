@@ -31,6 +31,11 @@ export async function middleware(request: NextRequest) {
     return response;
   }
 
+  // Proteksi rute khusus superadmin (/admin/*)
+  if (pathname.startsWith('/admin') && session.role !== 'superadmin') {
+    return NextResponse.redirect(new URL('/', request.url));
+  }
+
   return NextResponse.next();
 }
 
@@ -38,10 +43,10 @@ export const config = {
   matcher: [
     /*
      * Cocokkan semua rute halaman kecuali:
-     * - /api/auth/* (endpoint login, logout, me)
-     * - /_next/static & /_next/image (aset internal Next.js)
+     * - /api/* (seluruh API route memvalidasi sesi & role sendiri agar mengembalikan JSON 401/403)
+     * - /_next/static & /_next/image
      * - favicon.ico dan file gambar/statis
      */
-    '/((?!api/auth|_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)',
+    '/((?!api|_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)',
   ],
 };

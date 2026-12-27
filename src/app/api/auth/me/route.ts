@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
+import { isServerGasConfigured } from '@/lib/gas-server';
 
 export async function GET() {
   const session = await getSession();
@@ -17,5 +18,6 @@ export async function GET() {
   return NextResponse.json({
     success: true,
     data: session,
+    mode: isServerGasConfigured() ? 'gas' : 'demo',
   });
 }

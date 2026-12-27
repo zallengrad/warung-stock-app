@@ -1,19 +1,24 @@
 /**
- * Google Apps Script Web App untuk Aplikasi Pencatatan Stok Barang (Warung Wage)
+ * Google Apps Script Web App Pusat — Aplikasi Pencatatan Stok Multi-Warung
  * Fase 1: CRUD Master_Barang
  * Fase 2: Autentikasi Login-Only (Tab Users)
+ * Fase 3: Arsitektur Multi-Warung (Beda File Spreadsheet) & Auto-Generate Spreadsheet via DriveApp
  *
- * Cara Setup / Update:
- * 1. Buka Google Spreadsheet Anda -> Extensions -> Apps Script.
- * 2. Pastikan seluruh kode di editor diganti dengan kode ini dan simpan.
- * 3. Buat tab "Users" dengan header: username | password | nama | role | status
- *    Isi minimal 1 akun (contoh: admin | rahasia123 | Pemilik Warung | admin | aktif).
- * 4. Jika baru pertama kali: Deploy -> New deployment -> Web app (Execute as: Me, Access: Anyone).
- *    Jika memperbarui script lama: Deploy -> Manage deployments -> Edit (ikon pensil) -> Version: New version -> Deploy.
+ * Cara Setup Script Properties (Project Settings -> Script Properties):
+ * - TEMPLATE_SPREADSHEET_ID : ID file Spreadsheet "Template_Stok_Warung" (berisi tab Master_Barang)
+ * - TARGET_FOLDER_ID        : ID folder Google Drive "Database_Warung"
+ * - ADMIN_SECRET            : Kunci rahasia acak (harus sama persis dengan ADMIN_SECRET di .env.local / Vercel)
+ *
+ * Struktur Header Tab "Users" di DB_Master_Users:
+ * user_id | username | password | nama_warung | role | spreadsheet_id | spreadsheet_url | owner_email | status
+ *
+ * Cara Update Deployment:
+ * Deploy -> Manage deployments -> Edit (ikon pensil) -> Version: New version -> Deploy
+ * (Setujui izin akses Google Drive saat diminta re-authorize).
  */
 
-const SHEET_NAME = 'Master_Barang';
-const HEADERS = [
+const BARANG_SHEET_NAME = 'Master_Barang';
+const BARANG_HEADERS = [
   'id',
   'nama_barang',
   'kategori',
@@ -25,20 +30,59 @@ const HEADERS = [
 ];
 
 const USERS_SHEET_NAME = 'Users';
-const USERS_HEADERS = ['username', 'password', 'nama', 'role', 'status'];
+const USERS_HEADERS = [
+  'user_id',
+  'username',
+  'password',
+  'nama_warung',
+  'role',
+  'spreadsheet_id',
+  'spreadsheet_url',
+  'owner_email',
+  'status',
+];
 
-function getOrCreateSheet() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  let sheet = ss.getSheetByName(SHEET_NAME);
+function createJsonResponse(payload) {
+  return ContentService.createTextOutput(JSON.stringify(payload)).setMimeType(
+    ContentService.MimeType.JSON
+  );
+}
 
+function getWibTimestamp() {
+  return Utilities.formatDate(new Date(), 'Asia/Jakarta', 'yyyy-MM-dd HH:mm:ss');
+}
+
+function getScriptProperty(key) {
+  return String(
+    PropertiesService.getScriptProperties().getProperty(key) || ''
+  ).trim();
+}
+
+function getWarungSheet(spreadsheetId) {
+  const cleanId = String(spreadsheetId || '').trim();
+  if (!cleanId) {
+    throw new Error('spreadsheet_id wajib disertakan.');
+  }
+
+  let ss;
+  try {
+    ss = SpreadsheetApp.openById(cleanId);
+  } catch (err) {
+    throw new Error(
+      'File Spreadsheet warung tidak dapat dibuka. Pastikan spreadsheet_id valid dan akun pemilik GAS memiliki akses.'
+    );
+  }
+
+  let sheet = ss.getSheetByName(BARANG_SHEET_NAME);
   if (!sheet) {
-    sheet = ss.insertSheet(SHEET_NAME);
-    sheet.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]);
-    sheet.getRange(1, 1, 1, HEADERS.length).setFontWeight('bold');
-    sheet.setFrozenRows(1);
-  } else if (sheet.getLastRow() === 0) {
-    sheet.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]);
-    sheet.getRange(1, 1, 1, HEADERS.length).setFontWeight('bold');
+    throw new Error(
+      'Tab Master_Barang tidak ditemukan pada file spreadsheet warung.'
+    );
+  }
+
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, BARANG_HEADERS.length).setValues([BARANG_HEADERS]);
+    sheet.getRange(1, 1, 1, BARANG_HEADERS.length).setFontWeight('bold');
     sheet.setFrozenRows(1);
   }
 
@@ -63,14 +107,31 @@ function getOrCreateUsersSheet() {
   return sheet;
 }
 
-function getWibTimestamp() {
-  return Utilities.formatDate(new Date(), 'Asia/Jakarta', 'yyyy-MM-dd HH:mm:ss');
-}
+function getUsersHeaderMap(sheet) {
+  const lastCol = Math.max(sheet.getLastColumn(), USERS_HEADERS.length);
+  const headerRow = sheet
+    .getRange(1, 1, 1, lastCol)
+    .getValues()[0]
+    .map(function (h) {
+      return String(h || '').trim().toLowerCase();
+    });
 
-function createJsonResponse(payload) {
-  return ContentService.createTextOutput(JSON.stringify(payload)).setMimeType(
-    ContentService.MimeType.JSON
-  );
+  return {
+    lastCol: lastCol,
+    headerRow: headerRow,
+    user_id: headerRow.indexOf('user_id'),
+    username: headerRow.indexOf('username'),
+    password: headerRow.indexOf('password'),
+    nama_warung:
+      headerRow.indexOf('nama_warung') >= 0
+        ? headerRow.indexOf('nama_warung')
+        : headerRow.indexOf('nama'),
+    role: headerRow.indexOf('role'),
+    spreadsheet_id: headerRow.indexOf('spreadsheet_id'),
+    spreadsheet_url: headerRow.indexOf('spreadsheet_url'),
+    owner_email: headerRow.indexOf('owner_email'),
+    status: headerRow.indexOf('status'),
+  };
 }
 
 function sha256Hex(text) {
@@ -103,6 +164,22 @@ function isPasswordMatch(storedPassword, inputPassword) {
   return stored === input;
 }
 
+function normalizeRole(rawRole) {
+  const cleaned = String(rawRole || '').trim().toLowerCase();
+  if (cleaned === 'superadmin') return 'superadmin';
+  return 'owner';
+}
+
+function verifyAdminSecret(providedSecret) {
+  const expected = getScriptProperty('ADMIN_SECRET');
+  if (!expected) {
+    throw new Error(
+      'Script Property ADMIN_SECRET belum diatur di Google Apps Script (Project Settings -> Script Properties).'
+    );
+  }
+  return String(providedSecret || '').trim() === expected;
+}
+
 function handleLogin(body) {
   const inputUsername = String(body.username || '').trim().toLowerCase();
   const inputPassword = String(body.password || '');
@@ -125,28 +202,12 @@ function handleLogin(body) {
     });
   }
 
-  const headerRow = sheet
-    .getRange(1, 1, 1, sheet.getLastColumn())
-    .getValues()[0]
-    .map(function (h) {
-      return String(h || '').trim().toLowerCase();
-    });
+  const map = getUsersHeaderMap(sheet);
+  const colUsername = map.username >= 0 ? map.username : 1;
+  const colPassword = map.password >= 0 ? map.password : 2;
+  const colStatus = map.status >= 0 ? map.status : 8;
 
-  const idxUsername = headerRow.indexOf('username');
-  const idxPassword = headerRow.indexOf('password');
-  const idxNama = headerRow.indexOf('nama');
-  const idxRole = headerRow.indexOf('role');
-  const idxStatus = headerRow.indexOf('status');
-
-  const colUsername = idxUsername >= 0 ? idxUsername : 0;
-  const colPassword = idxPassword >= 0 ? idxPassword : 1;
-  const colNama = idxNama >= 0 ? idxNama : 2;
-  const colRole = idxRole >= 0 ? idxRole : 3;
-  const colStatus = idxStatus >= 0 ? idxStatus : 4;
-
-  const rows = sheet
-    .getRange(2, 1, lastRow - 1, Math.max(sheet.getLastColumn(), USERS_HEADERS.length))
-    .getValues();
+  const rows = sheet.getRange(2, 1, lastRow - 1, map.lastCol).getValues();
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
@@ -173,14 +234,36 @@ function handleLogin(body) {
       });
     }
 
+    const usernameVal = String(row[colUsername] || '').trim();
+    const userIdVal =
+      map.user_id >= 0 && String(row[map.user_id] || '').trim()
+        ? String(row[map.user_id]).trim()
+        : 'USR-' + (i + 1);
+    const namaWarungVal =
+      map.nama_warung >= 0 && String(row[map.nama_warung] || '').trim()
+        ? String(row[map.nama_warung]).trim()
+        : usernameVal;
+    const roleVal = normalizeRole(map.role >= 0 ? row[map.role] : 'owner');
+    const spreadsheetIdVal =
+      map.spreadsheet_id >= 0 ? String(row[map.spreadsheet_id] || '').trim() : '';
+    const spreadsheetUrlVal =
+      map.spreadsheet_url >= 0
+        ? String(row[map.spreadsheet_url] || '').trim()
+        : spreadsheetIdVal
+          ? 'https://docs.google.com/spreadsheets/d/' + spreadsheetIdVal
+          : '';
+
     return createJsonResponse({
       success: true,
       status: 'success',
       message: 'Login berhasil',
       data: {
-        username: String(row[colUsername] || '').trim(),
-        nama: String(row[colNama] || row[colUsername] || '').trim(),
-        role: String(row[colRole] || 'admin').trim() || 'admin',
+        user_id: userIdVal,
+        username: usernameVal,
+        nama_warung: namaWarungVal,
+        role: roleVal,
+        spreadsheet_id: spreadsheetIdVal,
+        spreadsheet_url: spreadsheetUrlVal,
       },
     });
   }
@@ -189,6 +272,230 @@ function handleLogin(body) {
     success: false,
     status: 'error',
     message: 'Username atau password salah.',
+  });
+}
+
+function handleListWarung(body) {
+  if (!verifyAdminSecret(body.admin_secret)) {
+    return createJsonResponse({
+      success: false,
+      status: 'error',
+      message: 'Akses ditolak: admin_secret tidak valid.',
+    });
+  }
+
+  const sheet = getOrCreateUsersSheet();
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) {
+    return createJsonResponse({
+      success: true,
+      status: 'success',
+      data: [],
+    });
+  }
+
+  const map = getUsersHeaderMap(sheet);
+  const rows = sheet.getRange(2, 1, lastRow - 1, map.lastCol).getValues();
+  const list = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const colUsername = map.username >= 0 ? map.username : 1;
+    const usernameVal = String(row[colUsername] || '').trim();
+    if (!usernameVal) continue;
+
+    const spreadsheetIdVal =
+      map.spreadsheet_id >= 0 ? String(row[map.spreadsheet_id] || '').trim() : '';
+    const spreadsheetUrlVal =
+      map.spreadsheet_url >= 0
+        ? String(row[map.spreadsheet_url] || '').trim()
+        : spreadsheetIdVal
+          ? 'https://docs.google.com/spreadsheets/d/' + spreadsheetIdVal
+          : '';
+
+    list.push({
+      user_id:
+        map.user_id >= 0 && String(row[map.user_id] || '').trim()
+          ? String(row[map.user_id]).trim()
+          : 'USR-' + (i + 1),
+      username: usernameVal,
+      nama_warung:
+        map.nama_warung >= 0 && String(row[map.nama_warung] || '').trim()
+          ? String(row[map.nama_warung]).trim()
+          : usernameVal,
+      role: normalizeRole(map.role >= 0 ? row[map.role] : 'owner'),
+      spreadsheet_id: spreadsheetIdVal,
+      spreadsheet_url: spreadsheetUrlVal,
+      owner_email:
+        map.owner_email >= 0 ? String(row[map.owner_email] || '').trim() : '',
+      status:
+        map.status >= 0 && String(row[map.status] || '').trim()
+          ? String(row[map.status]).trim().toLowerCase()
+          : 'aktif',
+    });
+  }
+
+  return createJsonResponse({
+    success: true,
+    status: 'success',
+    data: list,
+  });
+}
+
+function handleCreateWarung(body) {
+  if (!verifyAdminSecret(body.admin_secret)) {
+    return createJsonResponse({
+      success: false,
+      status: 'error',
+      message: 'Akses ditolak: admin_secret tidak valid.',
+    });
+  }
+
+  const namaWarung = String(body.nama_warung || '').trim();
+  const username = String(body.username || '').trim();
+  const password = String(body.password || '');
+  const ownerEmail = String(body.owner_email || '').trim();
+
+  if (!namaWarung || namaWarung.length < 2) {
+    return createJsonResponse({
+      success: false,
+      status: 'error',
+      message: 'Nama warung wajib diisi minimal 2 karakter.',
+    });
+  }
+
+  if (!username || username.length < 3) {
+    return createJsonResponse({
+      success: false,
+      status: 'error',
+      message: 'Username wajib diisi minimal 3 karakter.',
+    });
+  }
+
+  if (!password || password.length < 6) {
+    return createJsonResponse({
+      success: false,
+      status: 'error',
+      message: 'Password wajib diisi minimal 6 karakter.',
+    });
+  }
+
+  const templateId = getScriptProperty('TEMPLATE_SPREADSHEET_ID');
+  const targetFolderId = getScriptProperty('TARGET_FOLDER_ID');
+
+  if (!templateId) {
+    return createJsonResponse({
+      success: false,
+      status: 'error',
+      message:
+        'Script Property TEMPLATE_SPREADSHEET_ID belum diatur di Google Apps Script.',
+    });
+  }
+
+  if (!targetFolderId) {
+    return createJsonResponse({
+      success: false,
+      status: 'error',
+      message:
+        'Script Property TARGET_FOLDER_ID belum diatur di Google Apps Script.',
+    });
+  }
+
+  const sheet = getOrCreateUsersSheet();
+  const map = getUsersHeaderMap(sheet);
+  const lastRow = sheet.getLastRow();
+
+  // Pastikan username belum terdaftar (case-insensitive)
+  if (lastRow > 1) {
+    const colUsername = map.username >= 0 ? map.username : 1;
+    const existingUsernames = sheet
+      .getRange(2, colUsername + 1, lastRow - 1, 1)
+      .getValues();
+    const normalizedNew = username.toLowerCase();
+    for (let i = 0; i < existingUsernames.length; i++) {
+      if (
+        String(existingUsernames[i][0] || '')
+          .trim()
+          .toLowerCase() === normalizedNew
+      ) {
+        return createJsonResponse({
+          success: false,
+          status: 'error',
+          message: 'Username "' + username + '" sudah terdaftar.',
+        });
+      }
+    }
+  }
+
+  // Duplikasi Template_Stok_Warung ke folder Database_Warung
+  const templateFile = DriveApp.getFileById(templateId);
+  const targetFolder = DriveApp.getFolderById(targetFolderId);
+  const newFile = templateFile.makeCopy('Stok - ' + namaWarung, targetFolder);
+  const newSpreadsheetId = newFile.getId();
+  const newSpreadsheetUrl = newFile.getUrl();
+
+  let shareWarning = '';
+  if (ownerEmail) {
+    try {
+      newFile.addViewer(ownerEmail);
+    } catch (shareErr) {
+      shareWarning =
+        'Spreadsheet berhasil dibuat, tetapi gagal auto-share ke email ' +
+        ownerEmail +
+        ': ' +
+        (shareErr.message || 'kesalahan berbagi Drive');
+    }
+  }
+
+  const userId = 'USR-' + Date.now();
+  const newRecord = {
+    user_id: userId,
+    username: username,
+    password: password,
+    nama_warung: namaWarung,
+    role: 'owner',
+    spreadsheet_id: newSpreadsheetId,
+    spreadsheet_url: newSpreadsheetUrl,
+    owner_email: ownerEmail,
+    status: 'aktif',
+  };
+
+  // Susun baris sesuai urutan header yang ada di tab Users
+  const rowToAppend = new Array(map.lastCol).fill('');
+  const setCol = function (idx, fallbackIdx, val) {
+    const targetIdx = idx >= 0 ? idx : fallbackIdx;
+    if (targetIdx >= 0 && targetIdx < rowToAppend.length) {
+      rowToAppend[targetIdx] = val;
+    }
+  };
+
+  setCol(map.user_id, 0, newRecord.user_id);
+  setCol(map.username, 1, newRecord.username);
+  setCol(map.password, 2, newRecord.password);
+  setCol(map.nama_warung, 3, newRecord.nama_warung);
+  setCol(map.role, 4, newRecord.role);
+  setCol(map.spreadsheet_id, 5, newRecord.spreadsheet_id);
+  setCol(map.spreadsheet_url, 6, newRecord.spreadsheet_url);
+  setCol(map.owner_email, 7, newRecord.owner_email);
+  setCol(map.status, 8, newRecord.status);
+
+  sheet.appendRow(rowToAppend);
+
+  return createJsonResponse({
+    success: true,
+    status: 'success',
+    message: shareWarning || 'Warung dan spreadsheet berhasil dibuat.',
+    data: {
+      user_id: newRecord.user_id,
+      username: newRecord.username,
+      nama_warung: newRecord.nama_warung,
+      role: newRecord.role,
+      spreadsheet_id: newRecord.spreadsheet_id,
+      spreadsheet_url: newRecord.spreadsheet_url,
+      owner_email: newRecord.owner_email,
+      status: newRecord.status,
+      share_warning: shareWarning || undefined,
+    },
   });
 }
 
@@ -207,50 +514,64 @@ function rowToObject(row) {
 
 function doGet(e) {
   try {
-    const sheet = getOrCreateSheet();
+    const spreadsheetId =
+      e && e.parameter ? String(e.parameter.spreadsheet_id || '').trim() : '';
+    const sheet = getWarungSheet(spreadsheetId);
     const lastRow = sheet.getLastRow();
 
     if (lastRow <= 1) {
       if (e && e.parameter && e.parameter.id) {
         return createJsonResponse({
+          success: false,
           status: 'error',
           message: 'Barang tidak ditemukan',
           data: null,
         });
       }
       return createJsonResponse({
+        success: true,
         status: 'success',
         data: [],
       });
     }
 
-    const rows = sheet.getRange(2, 1, lastRow - 1, HEADERS.length).getValues();
+    const rows = sheet
+      .getRange(2, 1, lastRow - 1, BARANG_HEADERS.length)
+      .getValues();
     const items = rows
-      .filter((row) => String(row[0] || '').trim() !== '')
+      .filter(function (row) {
+        return String(row[0] || '').trim() !== '';
+      })
       .map(rowToObject);
 
     if (e && e.parameter && e.parameter.id) {
       const targetId = String(e.parameter.id).trim();
-      const found = items.find((item) => item.id === targetId);
+      const found = items.find(function (item) {
+        return item.id === targetId;
+      });
       if (!found) {
         return createJsonResponse({
+          success: false,
           status: 'error',
           message: 'Barang tidak ditemukan',
           data: null,
         });
       }
       return createJsonResponse({
+        success: true,
         status: 'success',
         data: found,
       });
     }
 
     return createJsonResponse({
+      success: true,
       status: 'success',
       data: items,
     });
   } catch (err) {
     return createJsonResponse({
+      success: false,
       status: 'error',
       message: err.message || 'Gagal membaca data dari Spreadsheet',
     });
@@ -271,7 +592,7 @@ function doPost(e) {
 
   const action = String(body.action || '').toLowerCase();
 
-  // Handler autentikasi login (read-only terhadap sheet Users)
+  // Handler read-only: login & list_warung
   if (action === 'login') {
     try {
       return handleLogin(body);
@@ -284,15 +605,35 @@ function doPost(e) {
     }
   }
 
+  if (action === 'list_warung') {
+    try {
+      return handleListWarung(body);
+    } catch (err) {
+      return createJsonResponse({
+        success: false,
+        status: 'error',
+        message: err.message || 'Gagal memuat daftar warung',
+      });
+    }
+  }
+
   const lock = LockService.getScriptLock();
   try {
-    lock.waitLock(10000);
-    const sheet = getOrCreateSheet();
+    lock.waitLock(15000);
+
+    // Handler pembuatan warung & spreadsheet baru (auto-generate)
+    if (action === 'create_warung') {
+      return handleCreateWarung(body);
+    }
+
+    // Handler CRUD Barang (multi-warung berdasarkan spreadsheet_id)
+    const sheet = getWarungSheet(body.spreadsheet_id);
 
     if (action === 'create') {
       const namaBarang = String(body.nama_barang || '').trim();
       if (!namaBarang) {
         return createJsonResponse({
+          success: false,
           status: 'error',
           message: 'Nama barang wajib diisi',
         });
@@ -322,6 +663,7 @@ function doPost(e) {
       ]);
 
       return createJsonResponse({
+        success: true,
         status: 'success',
         message: 'Barang berhasil ditambahkan',
         data: newItem,
@@ -332,6 +674,7 @@ function doPost(e) {
       const targetId = String(body.id || '').trim();
       if (!targetId) {
         return createJsonResponse({
+          success: false,
           status: 'error',
           message: 'ID barang wajib disertakan',
         });
@@ -340,16 +683,22 @@ function doPost(e) {
       const lastRow = sheet.getLastRow();
       if (lastRow <= 1) {
         return createJsonResponse({
+          success: false,
           status: 'error',
           message: 'Data barang kosong',
         });
       }
 
-      const rows = sheet.getRange(2, 1, lastRow - 1, HEADERS.length).getValues();
-      const rowIndex = rows.findIndex((r) => String(r[0]).trim() === targetId);
+      const rows = sheet
+        .getRange(2, 1, lastRow - 1, BARANG_HEADERS.length)
+        .getValues();
+      const rowIndex = rows.findIndex(function (r) {
+        return String(r[0]).trim() === targetId;
+      });
 
       if (rowIndex === -1) {
         return createJsonResponse({
+          success: false,
           status: 'error',
           message: 'Barang dengan ID ' + targetId + ' tidak ditemukan',
         });
@@ -387,7 +736,7 @@ function doPost(e) {
       };
 
       sheet
-        .getRange(rowIndex + 2, 1, 1, HEADERS.length)
+        .getRange(rowIndex + 2, 1, 1, BARANG_HEADERS.length)
         .setValues([
           [
             updatedItem.id,
@@ -402,6 +751,7 @@ function doPost(e) {
         ]);
 
       return createJsonResponse({
+        success: true,
         status: 'success',
         message: 'Barang berhasil diperbarui',
         data: updatedItem,
@@ -412,6 +762,7 @@ function doPost(e) {
       const targetId = String(body.id || '').trim();
       if (!targetId) {
         return createJsonResponse({
+          success: false,
           status: 'error',
           message: 'ID barang wajib disertakan',
         });
@@ -420,18 +771,20 @@ function doPost(e) {
       const lastRow = sheet.getLastRow();
       if (lastRow <= 1) {
         return createJsonResponse({
+          success: false,
           status: 'error',
           message: 'Data barang kosong',
         });
       }
 
       const idValues = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
-      const rowIndex = idValues.findIndex(
-        (r) => String(r[0]).trim() === targetId
-      );
+      const rowIndex = idValues.findIndex(function (r) {
+        return String(r[0]).trim() === targetId;
+      });
 
       if (rowIndex === -1) {
         return createJsonResponse({
+          success: false,
           status: 'error',
           message: 'Barang tidak ditemukan',
         });
@@ -440,6 +793,7 @@ function doPost(e) {
       sheet.deleteRow(rowIndex + 2);
 
       return createJsonResponse({
+        success: true,
         status: 'success',
         message: 'Barang berhasil dihapus',
         data: { id: targetId },
@@ -447,12 +801,14 @@ function doPost(e) {
     }
 
     return createJsonResponse({
+      success: false,
       status: 'error',
       message:
-        'Action tidak dikenali. Gunakan: login, create, update, atau delete.',
+        'Action tidak dikenali. Gunakan: login, create_warung, list_warung, create, update, atau delete.',
     });
   } catch (err) {
     return createJsonResponse({
+      success: false,
       status: 'error',
       message: err.message || 'Terjadi kesalahan saat memproses permintaan',
     });
