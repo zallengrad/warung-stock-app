@@ -1,12 +1,15 @@
 /**
  * Google Apps Script Web App untuk Aplikasi Pencatatan Stok Barang (Warung Wage)
+ * Fase 1: CRUD Master_Barang
+ * Fase 2: Autentikasi Login-Only (Tab Users)
  *
- * Cara Setup:
- * 1. Buat Google Spreadsheet baru, lalu buka menu Extensions -> Apps Script.
- * 2. Hapus kode default dan tempel seluruh kode ini.
- * 3. Klik Deploy -> New deployment -> pilih Type: Web app.
- * 4. Execute as: "Me", Who has access: "Anyone".
- * 5. Klik Deploy, salin Web App URL, lalu masukkan ke .env.local sebagai NEXT_PUBLIC_GAS_URL.
+ * Cara Setup / Update:
+ * 1. Buka Google Spreadsheet Anda -> Extensions -> Apps Script.
+ * 2. Pastikan seluruh kode di editor diganti dengan kode ini dan simpan.
+ * 3. Buat tab "Users" dengan header: username | password | nama | role | status
+ *    Isi minimal 1 akun (contoh: admin | rahasia123 | Pemilik Warung | admin | aktif).
+ * 4. Jika baru pertama kali: Deploy -> New deployment -> Web app (Execute as: Me, Access: Anyone).
+ *    Jika memperbarui script lama: Deploy -> Manage deployments -> Edit (ikon pensil) -> Version: New version -> Deploy.
  */
 
 const SHEET_NAME = 'Master_Barang';
@@ -20,6 +23,9 @@ const HEADERS = [
   'harga_jual',
   'updated_at',
 ];
+
+const USERS_SHEET_NAME = 'Users';
+const USERS_HEADERS = ['username', 'password', 'nama', 'role', 'status'];
 
 function getOrCreateSheet() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -39,6 +45,24 @@ function getOrCreateSheet() {
   return sheet;
 }
 
+function getOrCreateUsersSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(USERS_SHEET_NAME);
+
+  if (!sheet) {
+    sheet = ss.insertSheet(USERS_SHEET_NAME);
+    sheet.getRange(1, 1, 1, USERS_HEADERS.length).setValues([USERS_HEADERS]);
+    sheet.getRange(1, 1, 1, USERS_HEADERS.length).setFontWeight('bold');
+    sheet.setFrozenRows(1);
+  } else if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, USERS_HEADERS.length).setValues([USERS_HEADERS]);
+    sheet.getRange(1, 1, 1, USERS_HEADERS.length).setFontWeight('bold');
+    sheet.setFrozenRows(1);
+  }
+
+  return sheet;
+}
+
 function getWibTimestamp() {
   return Utilities.formatDate(new Date(), 'Asia/Jakarta', 'yyyy-MM-dd HH:mm:ss');
 }
@@ -47,6 +71,125 @@ function createJsonResponse(payload) {
   return ContentService.createTextOutput(JSON.stringify(payload)).setMimeType(
     ContentService.MimeType.JSON
   );
+}
+
+function sha256Hex(text) {
+  const digest = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    String(text),
+    Utilities.Charset.UTF_8
+  );
+  return digest
+    .map(function (byte) {
+      const v = (byte + 256) % 256;
+      return ('0' + v.toString(16)).slice(-2);
+    })
+    .join('');
+}
+
+function isPasswordMatch(storedPassword, inputPassword) {
+  const stored = String(storedPassword || '');
+  const input = String(inputPassword || '');
+  if (!stored || !input) return false;
+
+  // Mendukung plain text maupun hash SHA-256 (64 karakter hex)
+  if (/^[a-f0-9]{64}$/i.test(stored)) {
+    return (
+      stored.toLowerCase() === sha256Hex(input).toLowerCase() ||
+      stored === input
+    );
+  }
+
+  return stored === input;
+}
+
+function handleLogin(body) {
+  const inputUsername = String(body.username || '').trim().toLowerCase();
+  const inputPassword = String(body.password || '');
+
+  if (!inputUsername || !inputPassword) {
+    return createJsonResponse({
+      success: false,
+      status: 'error',
+      message: 'Username atau password salah.',
+    });
+  }
+
+  const sheet = getOrCreateUsersSheet();
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) {
+    return createJsonResponse({
+      success: false,
+      status: 'error',
+      message: 'Username atau password salah.',
+    });
+  }
+
+  const headerRow = sheet
+    .getRange(1, 1, 1, sheet.getLastColumn())
+    .getValues()[0]
+    .map(function (h) {
+      return String(h || '').trim().toLowerCase();
+    });
+
+  const idxUsername = headerRow.indexOf('username');
+  const idxPassword = headerRow.indexOf('password');
+  const idxNama = headerRow.indexOf('nama');
+  const idxRole = headerRow.indexOf('role');
+  const idxStatus = headerRow.indexOf('status');
+
+  const colUsername = idxUsername >= 0 ? idxUsername : 0;
+  const colPassword = idxPassword >= 0 ? idxPassword : 1;
+  const colNama = idxNama >= 0 ? idxNama : 2;
+  const colRole = idxRole >= 0 ? idxRole : 3;
+  const colStatus = idxStatus >= 0 ? idxStatus : 4;
+
+  const rows = sheet
+    .getRange(2, 1, lastRow - 1, Math.max(sheet.getLastColumn(), USERS_HEADERS.length))
+    .getValues();
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const rowUsername = String(row[colUsername] || '').trim().toLowerCase();
+    if (!rowUsername || rowUsername !== inputUsername) {
+      continue;
+    }
+
+    const rowStatus = String(row[colStatus] || '').trim().toLowerCase();
+    if (rowStatus !== 'aktif') {
+      return createJsonResponse({
+        success: false,
+        status: 'error',
+        message: 'Username atau password salah.',
+      });
+    }
+
+    const rowPassword = String(row[colPassword] || '');
+    if (!isPasswordMatch(rowPassword, inputPassword)) {
+      return createJsonResponse({
+        success: false,
+        status: 'error',
+        message: 'Username atau password salah.',
+      });
+    }
+
+    return createJsonResponse({
+      success: true,
+      status: 'success',
+      message: 'Login berhasil',
+      data: {
+        username: String(row[colUsername] || '').trim(),
+        nama: String(row[colNama] || row[colUsername] || '').trim(),
+        role: String(row[colRole] || 'admin').trim() || 'admin',
+      },
+    });
+  }
+
+  return createJsonResponse({
+    success: false,
+    status: 'error',
+    message: 'Username atau password salah.',
+  });
 }
 
 function rowToObject(row) {
@@ -115,11 +258,35 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  let body;
+  try {
+    body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+  } catch (err) {
+    return createJsonResponse({
+      success: false,
+      status: 'error',
+      message: 'Format payload JSON tidak valid',
+    });
+  }
+
+  const action = String(body.action || '').toLowerCase();
+
+  // Handler autentikasi login (read-only terhadap sheet Users)
+  if (action === 'login') {
+    try {
+      return handleLogin(body);
+    } catch (err) {
+      return createJsonResponse({
+        success: false,
+        status: 'error',
+        message: err.message || 'Gagal memproses login',
+      });
+    }
+  }
+
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(10000);
-    const body = JSON.parse(e.postData.contents || '{}');
-    const action = String(body.action || '').toLowerCase();
     const sheet = getOrCreateSheet();
 
     if (action === 'create') {
@@ -281,7 +448,8 @@ function doPost(e) {
 
     return createJsonResponse({
       status: 'error',
-      message: 'Action tidak dikenali. Gunakan: create, update, atau delete.',
+      message:
+        'Action tidak dikenali. Gunakan: login, create, update, atau delete.',
     });
   } catch (err) {
     return createJsonResponse({

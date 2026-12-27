@@ -1,16 +1,21 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   AlertCircle,
   Database,
+  Loader2,
+  LogOut,
   Package,
   Plus,
   RefreshCw,
   RotateCcw,
+  UserCircle2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Barang, BarangInput, FilterStatusStok } from '@/types/barang';
+import type { AuthApiResponse, SessionUser } from '@/types/auth';
 import {
   createBarang,
   deleteBarang,
@@ -27,8 +32,11 @@ import { BarangFormModal } from '@/components/BarangFormModal';
 import { DeleteDialog } from '@/components/DeleteDialog';
 
 export default function HomePage() {
+  const router = useRouter();
   const dataSourceMode = getDataSourceMode();
 
+  const [currentUser, setCurrentUser] = useState<SessionUser | null>(null);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [items, setItems] = useState<Barang[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -71,6 +79,44 @@ export default function HomePage() {
   useEffect(() => {
     void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    let active = true;
+    const loadCurrentUser = async () => {
+      try {
+        const res = await fetch('/api/auth/me', { cache: 'no-store' });
+        if (res.status === 401) {
+          if (active) {
+            router.replace('/login');
+          }
+          return;
+        }
+        const payload = (await res.json()) as AuthApiResponse;
+        if (active && payload.success && payload.data) {
+          setCurrentUser(payload.data);
+        }
+      } catch {
+        // Ignore transient network errors for user badge
+      }
+    };
+    void loadCurrentUser();
+    return () => {
+      active = false;
+    };
+  }, [router]);
+
+  const handleLogout = async () => {
+    setIsLoggingOut(true);
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+      toast.success('Berhasil keluar');
+      router.replace('/login');
+      router.refresh();
+    } catch {
+      toast.error('Gagal keluar dari sesi');
+      setIsLoggingOut(false);
+    }
+  };
 
   const handleRefresh = async () => {
     setIsRefreshing(true);
@@ -268,7 +314,17 @@ export default function HomePage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {currentUser && (
+              <div
+                className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 md:inline-flex"
+                title={`Masuk sebagai ${currentUser.nama} (${currentUser.username})`}
+              >
+                <UserCircle2 className="h-4 w-4 text-indigo-600" />
+                <span>Halo, {currentUser.nama}</span>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={handleRefresh}
@@ -289,6 +345,21 @@ export default function HomePage() {
             >
               <Plus className="h-4 w-4" />
               <span>Tambah Barang</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={isLoggingOut}
+              title="Keluar dari akun"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 shadow-2xs transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isLoggingOut ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <LogOut className="h-4 w-4" />
+              )}
+              <span className="hidden sm:inline">Keluar</span>
             </button>
           </div>
         </div>
