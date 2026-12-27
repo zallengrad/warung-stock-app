@@ -1,18 +1,17 @@
-import type { Metadata } from 'next';
-import { Inter } from 'next/font/google';
-import { Toaster } from 'sonner';
-import './globals.css';
+import type { Metadata } from "next";
+import { Inter } from "next/font/google";
+import { Toaster } from "sonner";
+import "./globals.css";
 
 const inter = Inter({
-  subsets: ['latin'],
-  display: 'swap',
-  variable: '--font-inter',
+  subsets: ["latin"],
+  display: "swap",
+  variable: "--font-inter",
 });
 
 export const metadata: Metadata = {
-  title: 'Warung Wage — Pencatatan Stok Barang',
-  description:
-    'Aplikasi web CRUD pencatatan stok barang real-time terintegrasi dengan Google Sheets & Google Apps Script.',
+  title: "Stok — Pencatatan Stok Barang",
+  description: "Aplikasi web pencatatan stok barang real-time terintegrasi ",
 };
 
 export default function RootLayout({
