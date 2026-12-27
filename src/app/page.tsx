@@ -1,0 +1,403 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  Database,
+  Package,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import type { Barang, BarangInput, FilterStatusStok } from '@/types/barang';
+import {
+  createBarang,
+  deleteBarang,
+  fetchAllBarang,
+  getDataSourceMode,
+  resetDemoData,
+  updateBarang,
+} from '@/lib/api';
+import { getStatusStok } from '@/lib/format';
+import { cn } from '@/lib/utils';
+import { SummaryCards } from '@/components/SummaryCards';
+import { BarangTable } from '@/components/BarangTable';
+import { BarangFormModal } from '@/components/BarangFormModal';
+import { DeleteDialog } from '@/components/DeleteDialog';
+
+export default function HomePage() {
+  const dataSourceMode = getDataSourceMode();
+
+  const [items, setItems] = useState<Barang[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Filter & Search state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedKategori, setSelectedKategori] = useState('semua');
+  const [statusFilter, setStatusFilter] = useState<FilterStatusStok>('semua');
+
+  // Modal & Mutation state
+  const [isFormOpen, setIsFormOpen] = useState(false);
+  const [editingItem, setEditingItem] = useState<Barang | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [deletingItem, setDeletingItem] = useState<Barang | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [updatingStockIds, setUpdatingStockIds] = useState<Set<string>>(
+    () => new Set()
+  );
+
+  const loadData = useCallback(async (showToastOnSuccess = false) => {
+    setErrorMessage(null);
+    try {
+      const data = await fetchAllBarang();
+      setItems(data);
+      if (showToastOnSuccess) {
+        toast.success('Data stok berhasil diperbarui');
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Gagal memuat data stok barang';
+      setErrorMessage(message);
+      toast.error(message);
+    } finally {
+      setIsLoading(false);
+      setIsRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadData(false);
+  }, [loadData]);
+
+  const handleRefresh = async () => {
+    setIsRefreshing(true);
+    await loadData(true);
+  };
+
+  const handleResetDemo = () => {
+    const restored = resetDemoData();
+    setItems(restored);
+    toast.success('Data demo dikembalikan ke awal');
+  };
+
+  const kategoriOptions = useMemo(() => {
+    const unique = new Set<string>();
+    items.forEach((item) => {
+      if (item.kategori.trim()) unique.add(item.kategori.trim());
+    });
+    return Array.from(unique).sort((a, b) => a.localeCompare(b, 'id-ID'));
+  }, [items]);
+
+  // Base items filtered by search + kategori (used for status chip counts)
+  const baseFilteredItems = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return items.filter((item) => {
+      const matchesKategori =
+        selectedKategori === 'semua' || item.kategori === selectedKategori;
+      if (!matchesKategori) return false;
+
+      if (!query) return true;
+      return (
+        item.nama_barang.toLowerCase().includes(query) ||
+        item.id.toLowerCase().includes(query)
+      );
+    });
+  }, [items, searchQuery, selectedKategori]);
+
+  const statusCounts = useMemo<Record<FilterStatusStok, number>>(() => {
+    let tersedia = 0;
+    let menipis = 0;
+    let habis = 0;
+
+    for (const item of baseFilteredItems) {
+      const status = getStatusStok(item.stok).key;
+      if (status === 'habis') habis += 1;
+      else if (status === 'menipis') menipis += 1;
+      else tersedia += 1;
+    }
+
+    return {
+      semua: baseFilteredItems.length,
+      tersedia,
+      menipis,
+      habis,
+    };
+  }, [baseFilteredItems]);
+
+  const filteredItems = useMemo(() => {
+    if (statusFilter === 'semua') return baseFilteredItems;
+    return baseFilteredItems.filter(
+      (item) => getStatusStok(item.stok).key === statusFilter
+    );
+  }, [baseFilteredItems, statusFilter]);
+
+  const handleResetFilters = () => {
+    setSearchQuery('');
+    setSelectedKategori('semua');
+    setStatusFilter('semua');
+  };
+
+  const handleOpenCreate = () => {
+    setEditingItem(null);
+    setIsFormOpen(true);
+  };
+
+  const handleOpenEdit = (item: Barang) => {
+    setEditingItem(item);
+    setIsFormOpen(true);
+  };
+
+  const handleFormSubmit = async (values: BarangInput) => {
+    setIsSubmitting(true);
+    try {
+      if (editingItem) {
+        const updated = await updateBarang({
+          id: editingItem.id,
+          ...values,
+        });
+        setItems((prev) =>
+          prev.map((item) => (item.id === updated.id ? updated : item))
+        );
+        toast.success(`"${updated.nama_barang}" berhasil diperbarui`);
+      } else {
+        const created = await createBarang(values);
+        setItems((prev) => [created, ...prev]);
+        toast.success(`"${created.nama_barang}" berhasil ditambahkan`);
+      }
+      setIsFormOpen(false);
+      setEditingItem(null);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Gagal menyimpan data barang';
+      toast.error(message);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleQuickUpdateStock = async (item: Barang, delta: number) => {
+    const nextStock = Math.max(0, item.stok + delta);
+    if (nextStock === item.stok) return;
+
+    setUpdatingStockIds((prev) => {
+      const next = new Set(prev);
+      next.add(item.id);
+      return next;
+    });
+
+    try {
+      const updated = await updateBarang({
+        id: item.id,
+        stok: nextStock,
+      });
+      setItems((prev) =>
+        prev.map((row) => (row.id === updated.id ? updated : row))
+      );
+      toast.success(
+        `Stok ${updated.nama_barang}: ${updated.stok} ${updated.satuan}`
+      );
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Gagal memperbarui stok';
+      toast.error(message);
+    } finally {
+      setUpdatingStockIds((prev) => {
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deletingItem) return;
+    setIsDeleting(true);
+    try {
+      await deleteBarang(deletingItem.id);
+      setItems((prev) => prev.filter((item) => item.id !== deletingItem.id));
+      toast.success('Barang berhasil dihapus');
+      setDeletingItem(null);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Gagal menghapus barang';
+      toast.error(message);
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 pb-12">
+      {/* Sticky Header */}
+      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-xs">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6 lg:px-8">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs">
+              <Package className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-lg font-bold tracking-tight text-slate-900">
+                  Warung Wage
+                </h1>
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium',
+                    dataSourceMode === 'gas'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                      : 'border-amber-200 bg-amber-50 text-amber-700'
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'h-1.5 w-1.5 rounded-full',
+                      dataSourceMode === 'gas'
+                        ? 'bg-emerald-500'
+                        : 'bg-amber-500'
+                    )}
+                  />
+                  {dataSourceMode === 'gas' ? 'Google Sheets' : 'Mode Demo'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500">
+                Pencatatan Stok Barang Real-Time
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRefresh}
+              disabled={isLoading || isRefreshing}
+              title="Muat ulang data terbaru"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 shadow-2xs transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <RefreshCw
+                className={cn('h-4 w-4', isRefreshing && 'animate-spin')}
+              />
+              <span className="hidden sm:inline">Refresh</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleOpenCreate}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Tambah Barang</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="mx-auto max-w-7xl space-y-6 px-4 pt-6 sm:px-6 lg:px-8">
+        {/* Demo Mode Info Banner */}
+        {dataSourceMode === 'demo' && (
+          <div className="flex flex-col gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-sm text-amber-900 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <Database className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <p className="text-xs leading-relaxed sm:text-sm">
+                <strong className="font-semibold">Mode Demo aktif</strong>{' '}
+                (tersimpan di browser). Untuk menghubungkan ke Google Sheets,
+                isi{' '}
+                <code className="rounded bg-amber-100/90 px-1.5 py-0.5 font-mono text-xs">
+                  NEXT_PUBLIC_GAS_URL
+                </code>{' '}
+                di file{' '}
+                <code className="rounded bg-amber-100/90 px-1.5 py-0.5 font-mono text-xs">
+                  .env.local
+                </code>{' '}
+                menggunakan skrip di{' '}
+                <code className="rounded bg-amber-100/90 px-1.5 py-0.5 font-mono text-xs">
+                  gas/Code.gs
+                </code>
+                .
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleResetDemo}
+              className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-800 transition hover:bg-amber-100 sm:self-auto"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset Data Demo
+            </button>
+          </div>
+        )}
+
+        {/* Error Banner */}
+        {errorMessage && (
+          <div className="flex flex-col gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+              <span>{errorMessage}</span>
+            </div>
+            <button
+              type="button"
+              onClick={handleRefresh}
+              className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 transition hover:bg-rose-100 sm:self-auto"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Coba Lagi
+            </button>
+          </div>
+        )}
+
+        {/* Summary Cards */}
+        <SummaryCards
+          items={items}
+          isLoading={isLoading}
+          activeStatusFilter={statusFilter}
+          onSelectStatusFilter={setStatusFilter}
+        />
+
+        {/* Barang Table / Mobile Cards */}
+        <BarangTable
+          items={filteredItems}
+          totalItemsCount={items.length}
+          isLoading={isLoading}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          selectedKategori={selectedKategori}
+          onKategoriChange={setSelectedKategori}
+          kategoriOptions={kategoriOptions}
+          statusFilter={statusFilter}
+          onStatusFilterChange={setStatusFilter}
+          statusCounts={statusCounts}
+          updatingStockIds={updatingStockIds}
+          onQuickUpdateStock={handleQuickUpdateStock}
+          onEdit={handleOpenEdit}
+          onDelete={setDeletingItem}
+          onOpenCreate={handleOpenCreate}
+          onResetFilters={handleResetFilters}
+        />
+      </main>
+
+      {/* Modal Tambah / Edit Barang */}
+      <BarangFormModal
+        isOpen={isFormOpen}
+        initialData={editingItem}
+        existingCategories={kategoriOptions}
+        isSubmitting={isSubmitting}
+        onClose={() => {
+          setIsFormOpen(false);
+          setEditingItem(null);
+        }}
+        onSubmit={handleFormSubmit}
+      />
+
+      {/* Dialog Konfirmasi Hapus */}
+      <DeleteDialog
+        item={deletingItem}
+        isDeleting={isDeleting}
+        onClose={() => setDeletingItem(null)}
+        onConfirm={handleConfirmDelete}
+      />
+    </div>
+  );
+}
